@@ -1,4 +1,4 @@
-﻿# RemoteDeck Universal Windows Setup and Updater
+# RemoteDeck Universal Windows Setup and Updater
 # Paste into PowerShell on any Windows 10/11 laptop:
 #   irm https://raw.githubusercontent.com/jeevesh-2010/remotedeck/main/install.ps1 | iex
 
