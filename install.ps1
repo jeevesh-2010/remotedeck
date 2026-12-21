@@ -69,12 +69,34 @@ try {
     Write-Step "Checking Python 3.10+"
     $pythonExe = Find-Python
     if (-not $pythonExe) {
-        Write-WarnMsg "Python 3.10+ not found. Attempting automatic install via winget..."
-        $winget = Get-Command winget -ErrorAction SilentlyContinue
-        if ($winget) {
-            & winget install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements
+        Write-WarnMsg "Python 3.10+ not found. Downloading official Python 3.12.10 from python.org..."
+        $is64 = [Environment]::Is64BitOperatingSystem
+        $pyFile = if ($is64) { "python-3.12.10-amd64.exe" } else { "python-3.12.10.exe" }
+        $pyUrl = "https://www.python.org/ftp/python/3.12.10/$pyFile"
+        $pyInstaller = Join-Path $env:TEMP $pyFile
+        try {
+            Invoke-WebRequest -Uri $pyUrl -OutFile $pyInstaller -UseBasicParsing
+            Write-Ok "Downloaded $pyFile. Installing silently (takes ~30 seconds)..."
+            $proc = Start-Process -FilePath $pyInstaller -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+                Write-WarnMsg "Per-user install returned code $($proc.ExitCode), retrying system-wide..."
+                $proc2 = Start-Process -FilePath $pyInstaller -ArgumentList "/quiet InstallAllUsers=1 PrependPath=1 Include_test=0 Include_launcher=1" -Wait -PassThru
+                if ($proc2.ExitCode -ne 0) {
+                    throw "Python installer exited with code $($proc2.ExitCode)."
+                }
+            }
             $env:PATH = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
             $pythonExe = Find-Python
+            if (-not $pythonExe) {
+                foreach ($direct in @(
+                    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+                    "C:\Program Files\Python312\python.exe"
+                )) {
+                    if (Test-Path $direct) { $pythonExe = $direct; break }
+                }
+            }
+        } finally {
+            Remove-Item -Path $pyInstaller -Force -ErrorAction SilentlyContinue
         }
     }
     if (-not $pythonExe) {
