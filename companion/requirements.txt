@@ -9,5 +9,6 @@ psutil>=6.0.0
 pycaw>=20240210
 comtypes>=1.4.8
 pywin32>=308
+cryptography>=42.0.0
 # Optional: mDNS remotedeck.local broadcast (may be blocked by strict Application Control policies)
 # zeroconf>=0.136.0

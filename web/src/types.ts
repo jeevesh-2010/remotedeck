@@ -2,7 +2,7 @@ export type TileSize = "1x1" | "2x1";
 export type BrowserKey = "edge" | "brave";
 
 export interface TileAction {
-  type: "url" | "browser" | "macro" | "app" | "media" | "volume" | "key" | "hotkey" | "system";
+  type: "url" | "browser" | "macro" | "app" | "media" | "volume" | "key" | "hotkey" | "system" | "text" | "focus_app" | "close_app";
   url?: string;
   browser?: BrowserKey;
   profile?: string;
@@ -14,6 +14,9 @@ export interface TileAction {
   level?: number;
   key?: string;
   keys?: string;
+  text?: string;
+  hwnd?: number;
+  target?: string;
 }
 
 export interface Tile {
@@ -114,10 +117,48 @@ export interface BrowserConfig {
   installed?: boolean;
 }
 
+/* ---- v2.0 Customizable Remote Layouts ---- */
+
+export type RemoteBlockId =
+  | "now_playing"
+  | "dpad"
+  | "nav_row"
+  | "volume"
+  | "media"
+  | "touchpad"
+  | "quick_shortcuts"
+  | "utility_bar";
+
+export interface ShortcutItem {
+  id: string;
+  name: string;
+  icon: string;
+  action: TileAction;
+}
+
+export interface RemoteBlockConfig {
+  id: RemoteBlockId;
+  enabled: boolean;
+}
+
+export interface RemoteLayout {
+  id: string;
+  name: string;
+  description?: string;
+  isPreset?: boolean;
+  blocks: RemoteBlockConfig[];
+  dpadSize: "compact" | "standard" | "large";
+  dpadDefaultMode: "dpad" | "touchpad";
+  volumeStyle: "rocker" | "slider" | "compact";
+  shortcutColumns: 2 | 3 | 4;
+  shortcuts: ShortcutItem[];
+}
+
 export interface PublicState {
   server: {
     laptop_name: string;
     port: number;
+    https_port?: number;
     target_monitor: string;
   };
   browsers: {
@@ -127,6 +168,8 @@ export interface PublicState {
   pages: DeckPage[];
   macros: Macro[];
   favorite_apps: FavoriteApp[];
+  layouts?: RemoteLayout[];
+  active_layout_id?: string;
   trusted_devices: TrustedDevice[];
 }
 
@@ -155,7 +198,15 @@ export interface MacroProgress {
   cancelled?: boolean;
 }
 
-export type TabId = "dashboard" | "remote" | "apps" | "macros" | "settings";
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  checked_at?: number;
+  error?: string;
+}
+
+export type SheetId = null | "apps" | "macros" | "keyboard" | "layouts" | "settings" | "airmouse";
 
 export interface SessionCreds {
   host: string;

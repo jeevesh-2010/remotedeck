@@ -238,28 +238,30 @@ try {
         Write-WarnMsg "Could not create Desktop shortcut: $($_.Exception.Message)"
     }
 
-    # 7. Configure Windows Firewall rule (Private Wi-Fi, TCP Port 8765)
+    # 7. Configure Windows Firewall rules (Private Wi-Fi, TCP 8765 HTTP + 8766 HTTPS Gyro)
     if (-not $SkipFw) {
-        Write-Step "Configuring Windows Firewall for local Wi-Fi (TCP $Port)"
-        $ruleName = "RemoteDeck Local Wi-Fi ($Port)"
-        try {
-            $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-            if ($existing) {
-                Write-Ok "Firewall rule already exists."
-            } else {
-                $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-                if ($isAdmin) {
-                    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private -ErrorAction Stop | Out-Null
-                    Write-Ok "Firewall rule added."
+        $HttpsPort = 8766
+        $PortsToOpen = @($Port, $HttpsPort)
+        Write-Step "Configuring Windows Firewall for local Wi-Fi (TCP $($PortsToOpen -join ', '))"
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        foreach ($p in $PortsToOpen) {
+            $ruleName = "RemoteDeck Local Wi-Fi ($p)"
+            try {
+                $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+                if ($existing) {
+                    Write-Ok "Firewall rule already exists for port $p."
+                } elseif ($isAdmin) {
+                    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $p -Profile Private -ErrorAction Stop | Out-Null
+                    Write-Ok "Firewall rule added for port $p."
                 } else {
-                    Write-WarnMsg "Requesting Administrator approval to add the Firewall rule..."
-                    $fwCmd = "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private | Out-Null"
+                    Write-WarnMsg "Requesting Administrator approval for firewall rule (port $p)..."
+                    $fwCmd = "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $p -Profile Private | Out-Null"
                     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -Command `"$fwCmd`""
-                    Write-Ok "Firewall rule configured."
+                    Write-Ok "Firewall rule configured for port $p."
                 }
+            } catch {
+                Write-WarnMsg "Skipped firewall rule for port $p (run companion\scripts\setup_firewall.ps1 as Admin later)."
             }
-        } catch {
-            Write-WarnMsg "Skipped firewall rule (you can run companion\scripts\setup_firewall.ps1 as Admin later)."
         }
     }
 

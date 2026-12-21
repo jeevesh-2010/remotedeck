@@ -17,14 +17,39 @@ import type {
   MonitorInfo,
   NowPlaying,
   PublicState,
+  RemoteLayout,
   RunningApp,
   SessionCreds,
   TileAction,
   TrustedDevice,
+  UpdateStatus,
   VolumeState,
 } from "./types";
 
 export type ConnStatus = "disconnected" | "connecting" | "online" | "auth_error";
+
+export const CLIENT_APP_VERSION: string = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "2.0.0";
+export const CLIENT_BUILD_ID: string = typeof __UI_BUILD_ID__ !== "undefined" ? __UI_BUILD_ID__ : "dev";
+
+const RELOAD_GUARD_KEY = "rd_reloaded_build_id";
+
+function maybeAutoReloadForBuild(serverBuildId: unknown): boolean {
+  if (typeof serverBuildId !== "string" || !serverBuildId) return false;
+  if (CLIENT_BUILD_ID === "dev" || serverBuildId.endsWith("-nobuild")) return false;
+  if (serverBuildId === CLIENT_BUILD_ID) return false;
+  try {
+    if (sessionStorage.getItem(RELOAD_GUARD_KEY) === serverBuildId) {
+      return false;
+    }
+    sessionStorage.setItem(RELOAD_GUARD_KEY, serverBuildId);
+  } catch {
+    // ignore storage errors
+  }
+  const url = new URL(window.location.href);
+  url.searchParams.set("_v", serverBuildId);
+  window.location.replace(url.toString());
+  return true;
+}
 
 export function useRemoteDeck() {
   const [session, setSession] = useState<SessionCreds | null>(() => loadSession());
@@ -34,7 +59,7 @@ export function useRemoteDeck() {
   const [volume, setVolume] = useState<VolumeState>({ level: 50, muted: false, supported: true });
   const [nowPlaying, setNowPlaying] = useState<NowPlaying>({
     available: false,
-    title: "Nothing playing",
+    title: "Ready",
     artist: "Windows Desktop",
     status: "idle",
     source: "none",
@@ -45,6 +70,11 @@ export function useRemoteDeck() {
   const [macroProgress, setMacroProgress] = useState<MacroProgress>({ running: false });
   const [devices, setDevices] = useState<TrustedDevice[]>([]);
   const [serverIp, setServerIp] = useState("");
+  const [serverVersion, setServerVersion] = useState<string>(CLIENT_APP_VERSION);
+  const [serverBuildId, setServerBuildId] = useState<string>(CLIENT_BUILD_ID);
+  const [httpsEnabled, setHttpsEnabled] = useState(false);
+  const [httpsUrl, setHttpsUrl] = useState("");
+  const [updatingBanner, setUpdatingBanner] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -54,6 +84,16 @@ export function useRemoteDeck() {
   const attemptRef = useRef(0);
   const sessionRef = useRef<SessionCreds | null>(session);
   sessionRef.current = session;
+
+  // Strip temporary ?_v=... cache-buster after reload so URL stays clean
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("_v")) {
+      params.delete("_v");
+      const qs = params.toString();
+      window.history.replaceState({}, document.title, window.location.pathname + (qs ? `?${qs}` : ""));
+    }
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -79,144 +119,200 @@ export function useRemoteDeck() {
     [sendRaw, showToast]
   );
 
-  const connect = useCallback((creds: SessionCreds) => {
-    if (wsRef.current) {
-      try {
-        wsRef.current.onclose = null;
-        wsRef.current.close();
-      } catch {
-        // ignore
-      }
-      wsRef.current = null;
-    }
-    if (reconnectTimer.current) {
-      window.clearTimeout(reconnectTimer.current);
-      reconnectTimer.current = null;
-    }
-    if (pingTimer.current) {
-      window.clearInterval(pingTimer.current);
-      pingTimer.current = null;
-    }
-
-    setStatus("connecting");
-    const base = normalizeHost(creds.host);
-    const wsUrl = base.replace(/^http/i, "ws") + `/ws?token=${encodeURIComponent(creds.token)}`;
-
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      setStatus("disconnected");
-      return;
-    }
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      attemptRef.current = 0;
-      setStatus("online");
-      ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-      pingTimer.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+  const connect = useCallback(
+    (creds: SessionCreds) => {
+      if (wsRef.current) {
+        try {
+          wsRef.current.onclose = null;
+          wsRef.current.close();
+        } catch {
+          // ignore
         }
-      }, 5000);
-    };
-
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        switch (msg.type) {
-          case "pong":
-            if (typeof msg.ts === "number") {
-              setLatencyMs(Math.max(1, Date.now() - msg.ts));
-            }
-            break;
-          case "auth_error":
-            setStatus("auth_error");
-            clearSession();
-            setSession(null);
-            showToast("Device access was revoked");
-            break;
-          case "init": {
-            const d = msg.data;
-            setState(d.state);
-            if (d.volume) setVolume(d.volume);
-            if (d.now_playing) setNowPlaying(d.now_playing);
-            if (d.monitors) setMonitors(d.monitors);
-            if (d.browsers_status) setBrowsersStatus(d.browsers_status);
-            if (typeof d.startup_enabled === "boolean") setStartupEnabled(d.startup_enabled);
-            if (d.macro_state) setMacroProgress(d.macro_state);
-            if (d.ip) setServerIp(d.ip);
-            if (d.devices) setDevices(d.devices);
-            break;
-          }
-          case "state":
-            setState(msg.data);
-            if (msg.data?.trusted_devices) {
-              setDevices((prev) =>
-                msg.data.trusted_devices.map((td: TrustedDevice) => ({
-                  ...td,
-                  online: prev.find((p) => p.id === td.id)?.online ?? false,
-                }))
-              );
-            }
-            break;
-          case "volume_state":
-            setVolume(msg.data);
-            break;
-          case "now_playing":
-            setNowPlaying(msg.data);
-            break;
-          case "macro_progress":
-            setMacroProgress(msg.data);
-            if (msg.data?.warnings?.length && !msg.data.running) {
-              showToast(`Macro finished with warning`);
-            }
-            break;
-          case "settings_meta":
-            if (msg.data?.browsers_status) setBrowsersStatus(msg.data.browsers_status);
-            if (msg.data?.monitors) setMonitors(msg.data.monitors);
-            if (typeof msg.data?.startup_enabled === "boolean") setStartupEnabled(msg.data.startup_enabled);
-            break;
-          case "meta":
-            if (msg.data?.volume) setVolume(msg.data.volume);
-            if (msg.data?.now_playing) setNowPlaying(msg.data.now_playing);
-            if (msg.data?.monitors) setMonitors(msg.data.monitors);
-            if (msg.data?.browsers_status) setBrowsersStatus(msg.data.browsers_status);
-            if (typeof msg.data?.startup_enabled === "boolean") setStartupEnabled(msg.data.startup_enabled);
-            if (msg.data?.devices) setDevices(msg.data.devices);
-            if (msg.data?.ip) setServerIp(msg.data.ip);
-            break;
-          case "ack":
-            if (msg.ok === false && msg.error) {
-              showToast(msg.error);
-            }
-            break;
-        }
-      } catch {
-        // ignore malformed packets
+        wsRef.current = null;
       }
-    };
-
-    ws.onclose = (ev) => {
+      if (reconnectTimer.current) {
+        window.clearTimeout(reconnectTimer.current);
+        reconnectTimer.current = null;
+      }
       if (pingTimer.current) {
         window.clearInterval(pingTimer.current);
         pingTimer.current = null;
       }
-      if (ev.code === 4001) {
-        setStatus("auth_error");
-        clearSession();
-        setSession(null);
+
+      setStatus("connecting");
+      const base = normalizeHost(creds.host);
+      const wsUrl = base.replace(/^http/i, "ws") + `/ws?token=${encodeURIComponent(creds.token)}`;
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        setStatus("disconnected");
         return;
       }
-      setStatus("disconnected");
-      if (sessionRef.current) {
-        const delay = Math.min(8000, 800 * Math.pow(1.6, attemptRef.current++));
-        reconnectTimer.current = window.setTimeout(() => {
-          if (sessionRef.current) connect(sessionRef.current);
-        }, delay);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        attemptRef.current = 0;
+        setStatus("online");
+        setUpdatingBanner(false);
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+        pingTimer.current = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+          }
+        }, 5000);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          switch (msg.type) {
+            case "pong":
+              if (typeof msg.ts === "number") {
+                setLatencyMs(Math.max(1, Date.now() - msg.ts));
+              }
+              break;
+            case "auth_error":
+              setStatus("auth_error");
+              clearSession();
+              setSession(null);
+              showToast("Device access was revoked");
+              break;
+            case "server_updating":
+              setUpdatingBanner(true);
+              showToast("Updating laptop & phone...");
+              break;
+            case "init": {
+              const d = msg.data;
+              if (d.ui_build_id) {
+                setServerBuildId(d.ui_build_id);
+                if (maybeAutoReloadForBuild(d.ui_build_id)) {
+                  showToast("Loading updated remote...");
+                  return;
+                }
+              }
+              if (d.version) setServerVersion(d.version);
+              if (typeof d.https_enabled === "boolean") setHttpsEnabled(d.https_enabled);
+              if (typeof d.https_url === "string") setHttpsUrl(d.https_url);
+              setState(d.state);
+              if (d.volume) setVolume(d.volume);
+              if (d.now_playing) setNowPlaying(d.now_playing);
+              if (d.monitors) setMonitors(d.monitors);
+              if (d.browsers_status) setBrowsersStatus(d.browsers_status);
+              if (typeof d.startup_enabled === "boolean") setStartupEnabled(d.startup_enabled);
+              if (d.macro_state) setMacroProgress(d.macro_state);
+              if (d.ip) setServerIp(d.ip);
+              if (d.devices) setDevices(d.devices);
+              break;
+            }
+            case "state":
+              setState(msg.data);
+              if (msg.data?.trusted_devices) {
+                setDevices((prev) =>
+                  msg.data.trusted_devices.map((td: TrustedDevice) => ({
+                    ...td,
+                    online: prev.find((p) => p.id === td.id)?.online ?? false,
+                  }))
+                );
+              }
+              break;
+            case "volume_state":
+              setVolume(msg.data);
+              break;
+            case "now_playing":
+              setNowPlaying(msg.data);
+              break;
+            case "macro_progress":
+              setMacroProgress(msg.data);
+              if (msg.data?.warnings?.length && !msg.data.running) {
+                showToast("Macro finished with warning");
+              }
+              break;
+            case "settings_meta":
+              if (msg.data?.browsers_status) setBrowsersStatus(msg.data.browsers_status);
+              if (msg.data?.monitors) setMonitors(msg.data.monitors);
+              if (typeof msg.data?.startup_enabled === "boolean") setStartupEnabled(msg.data.startup_enabled);
+              break;
+            case "meta":
+              if (msg.data?.ui_build_id) {
+                setServerBuildId(msg.data.ui_build_id);
+                if (maybeAutoReloadForBuild(msg.data.ui_build_id)) {
+                  showToast("Loading updated remote...");
+                  return;
+                }
+              }
+              if (msg.data?.version) setServerVersion(msg.data.version);
+              if (typeof msg.data?.https_enabled === "boolean") setHttpsEnabled(msg.data.https_enabled);
+              if (typeof msg.data?.https_url === "string") setHttpsUrl(msg.data.https_url);
+              if (msg.data?.volume) setVolume(msg.data.volume);
+              if (msg.data?.now_playing) setNowPlaying(msg.data.now_playing);
+              if (msg.data?.monitors) setMonitors(msg.data.monitors);
+              if (msg.data?.browsers_status) setBrowsersStatus(msg.data.browsers_status);
+              if (typeof msg.data?.startup_enabled === "boolean") setStartupEnabled(msg.data.startup_enabled);
+              if (msg.data?.devices) setDevices(msg.data.devices);
+              if (msg.data?.ip) setServerIp(msg.data.ip);
+              break;
+            case "ack":
+              if (msg.ok === false && msg.error) {
+                showToast(msg.error);
+              }
+              break;
+          }
+        } catch {
+          // ignore malformed packets
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (pingTimer.current) {
+          window.clearInterval(pingTimer.current);
+          pingTimer.current = null;
+        }
+        if (ev.code === 4001) {
+          setStatus("auth_error");
+          clearSession();
+          setSession(null);
+          return;
+        }
+        setStatus("disconnected");
+        if (sessionRef.current) {
+          const delay = Math.min(6000, 700 * Math.pow(1.5, attemptRef.current++));
+          reconnectTimer.current = window.setTimeout(() => {
+            if (sessionRef.current) connect(sessionRef.current);
+          }, delay);
+        }
+      };
+    },
+    [showToast]
+  );
+
+  // Seamless HTTP -> HTTPS session handoff via URL hash (#handoff=TOKEN&name=...)
+  const handoffDoneRef = useRef(false);
+  useEffect(() => {
+    if (handoffDoneRef.current) return;
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#handoff=")) {
+      handoffDoneRef.current = true;
+      const params = new URLSearchParams(hash.slice(1));
+      const token = params.get("handoff") || "";
+      const deviceId = params.get("device") || "handoff";
+      const deviceName = params.get("dname") || detectMobileDeviceName();
+      const laptopName = params.get("lname") || "RemoteDeck PC";
+      window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
+      if (token) {
+        const creds: SessionCreds = {
+          host: defaultHost(),
+          token,
+          deviceId,
+          deviceName,
+          laptopName,
+        };
+        saveSession(creds);
+        setSession(creds);
+        showToast("Switched to HTTPS Gyro Mode");
       }
-    };
+    }
   }, [showToast]);
 
   useEffect(() => {
@@ -233,7 +329,7 @@ export function useRemoteDeck() {
     };
   }, [session, connect]);
 
-  // Reconnect immediately when user returns to app on mobile
+  // Reconnect & check UI build immediately when user returns to app on mobile
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState === "visible" && sessionRef.current) {
@@ -316,6 +412,18 @@ export function useRemoteDeck() {
     }
   }, [connect]);
 
+  const getHttpsHandoffUrl = useCallback(() => {
+    if (!httpsUrl || !sessionRef.current) return httpsUrl;
+    const s = sessionRef.current;
+    const params = new URLSearchParams({
+      handoff: s.token,
+      device: s.deviceId,
+      dname: s.deviceName,
+      lname: s.laptopName,
+    });
+    return `${httpsUrl}/#${params.toString()}`;
+  }, [httpsUrl]);
+
   const savePages = useCallback(
     (pages: DeckPage[]) => {
       setState((prev) => (prev ? { ...prev, pages } : prev));
@@ -338,6 +446,15 @@ export function useRemoteDeck() {
       sendRaw({ type: "save_favorites", id: makeId("fav"), favorite_apps });
     },
     [sendRaw]
+  );
+
+  const saveLayoutsToPc = useCallback(
+    (layouts: RemoteLayout[], activeId: string) => {
+      setState((prev) => (prev ? { ...prev, layouts, active_layout_id: activeId } : prev));
+      sendRaw({ type: "save_layouts", id: makeId("lay"), layouts, active_layout_id: activeId });
+      showToast("Layouts synced to laptop");
+    },
+    [sendRaw, showToast]
   );
 
   const updateSettings = useCallback(
@@ -392,6 +509,19 @@ export function useRemoteDeck() {
     return apiFetch("/api/browsers/detect");
   }, [apiFetch]);
 
+  const checkForUpdate = useCallback(
+    async (force = false): Promise<UpdateStatus> => {
+      return apiFetch(`/api/update/status?force=${force ? 1 : 0}`);
+    },
+    [apiFetch]
+  );
+
+  const applyUpdate = useCallback(async () => {
+    setUpdatingBanner(true);
+    showToast("Updating laptop & reloading phones...");
+    return apiFetch("/api/update/apply", { method: "POST" });
+  }, [apiFetch, showToast]);
+
   return {
     session,
     status,
@@ -405,6 +535,12 @@ export function useRemoteDeck() {
     macroProgress,
     devices,
     serverIp,
+    serverVersion,
+    serverBuildId,
+    httpsEnabled,
+    httpsUrl,
+    getHttpsHandoffUrl,
+    updatingBanner,
     toast,
     showToast,
     sendRaw,
@@ -415,11 +551,14 @@ export function useRemoteDeck() {
     savePages,
     saveMacros,
     saveFavorites,
+    saveLayoutsToPc,
     updateSettings,
     fetchInstalledApps,
     fetchRunningApps,
     revokeDevice,
     rotatePairing,
     detectBrowsers,
+    checkForUpdate,
+    applyUpdate,
   };
 }

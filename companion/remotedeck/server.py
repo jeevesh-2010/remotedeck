@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -28,6 +30,7 @@ from .macro_engine import MacroEngine
 from .media_session import get_now_playing
 from .startup import is_startup_enabled, set_startup_enabled
 from .system_control import SystemController
+from .updater import check_for_update, spawn_in_place_update
 
 
 class PairRequest(BaseModel):
@@ -53,6 +56,20 @@ class RuntimeState:
         self.mdns = MDNSBroadcaster(port=int(server_cfg["port"]), name=server_cfg["laptop_name"])
         self._bg_task: asyncio.Task | None = None
         self.on_change_callbacks: list[Any] = []
+        self.https_enabled: bool = False
+        self.on_request_shutdown: Any = None
+
+    def get_https_url(self) -> str:
+        ip = get_local_ip()
+        https_port = int(self.config.get()["server"].get("https_port", 8766))
+        return f"https://{ip}:{https_port}"
+
+    def request_shutdown(self) -> None:
+        if callable(self.on_request_shutdown):
+            try:
+                self.on_request_shutdown()
+            except Exception:
+                pass
 
     def notify_ui(self) -> None:
         for cb in list(self.on_change_callbacks):
@@ -169,6 +186,32 @@ def _get_web_dist_dir() -> Path:
     return here.parent.parent / "web" / "dist"
 
 
+def _get_ui_build_id() -> str:
+    """Read build ID from web/dist/index.html meta tag, or hash index.html as fallback."""
+    index_file = _get_web_dist_dir() / "index.html"
+    if not index_file.is_file():
+        return f"{__version__}-nobuild"
+    try:
+        raw = index_file.read_bytes()
+        text = raw.decode("utf-8", errors="ignore")
+        m = re.search(r'<meta\s+name=["\']remotedeck-build["\']\s+content=["\']([^"\']+)["\']', text)
+        if m:
+            return m.group(1).strip()
+        return f"{__version__}-{hashlib.sha256(raw).hexdigest()[:10]}"
+    except Exception:
+        return __version__
+
+
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+_IMMUTABLE_HEADERS = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+}
+
+
 def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeState]:
     state = runtime or RuntimeState()
 
@@ -230,9 +273,13 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
             "ok": True,
             "app": "RemoteDeck",
             "version": __version__,
+            "ui_build_id": _get_ui_build_id(),
             "laptop_name": cfg["laptop_name"],
             "ip": get_local_ip(),
             "port": int(cfg["port"]),
+            "https_port": int(cfg.get("https_port", 8766)),
+            "https_enabled": bool(state.https_enabled),
+            "https_url": state.get_https_url() if state.https_enabled else "",
         }
 
     @app.post("/api/pair")
@@ -295,6 +342,24 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
         _require_auth(request)
         return {"detected": detect_browser_paths(), "status": state.browsers.get_browser_status()}
 
+    @app.get("/api/update/status")
+    async def update_status(request: Request, force: int = Query(default=0)):
+        _require_auth(request)
+        return await asyncio.to_thread(check_for_update, bool(force))
+
+    @app.post("/api/update/apply")
+    async def update_apply(request: Request):
+        _require_auth(request)
+        await state.broadcast({"type": "server_updating", "data": {"message": "Updating laptop & reloading phones..."}})
+        res = spawn_in_place_update()
+
+        async def _delayed_shutdown() -> None:
+            await asyncio.sleep(0.5)
+            state.request_shutdown()
+
+        asyncio.create_task(_delayed_shutdown())
+        return res
+
     @app.post("/api/devices/{device_id}/revoke")
     async def revoke_device(device_id: str, request: Request):
         _require_auth(request)
@@ -335,6 +400,11 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
                 "type": "init",
                 "data": {
                     "device_id": device_id,
+                    "version": __version__,
+                    "ui_build_id": _get_ui_build_id(),
+                    "https_enabled": bool(state.https_enabled),
+                    "https_port": int(state.config.get()["server"].get("https_port", 8766)),
+                    "https_url": state.get_https_url() if state.https_enabled else "",
                     "state": state.config.get_public_state(),
                     "volume": await asyncio.to_thread(state.system.get_volume_state),
                     "now_playing": await get_now_playing(),
@@ -411,6 +481,19 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
                         await ws.send_text(json.dumps({"type": "ack", "id": req_id, "ok": True}))
                     continue
 
+                if mtype == "save_layouts":
+                    layouts = msg.get("layouts")
+                    active_id = msg.get("active_layout_id")
+                    if isinstance(layouts, list):
+                        def _apply_layouts(d: dict[str, Any]) -> None:
+                            d["layouts"] = layouts
+                            if isinstance(active_id, str):
+                                d["active_layout_id"] = active_id
+                        state.config.update(_apply_layouts)
+                        await state.broadcast_state()
+                        await ws.send_text(json.dumps({"type": "ack", "id": req_id, "ok": True}))
+                    continue
+
                 if mtype == "update_settings":
                     updates = msg.get("settings") or {}
 
@@ -453,6 +536,11 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
                             {
                                 "type": "meta",
                                 "data": {
+                                    "version": __version__,
+                                    "ui_build_id": _get_ui_build_id(),
+                                    "https_enabled": bool(state.https_enabled),
+                                    "https_port": int(state.config.get()["server"].get("https_port", 8766)),
+                                    "https_url": state.get_https_url() if state.https_enabled else "",
                                     "volume": await asyncio.to_thread(state.system.get_volume_state),
                                     "now_playing": await get_now_playing(),
                                     "monitors": await asyncio.to_thread(state.system.list_monitors),
@@ -477,23 +565,25 @@ def create_app(runtime: RuntimeState | None = None) -> tuple[FastAPI, RuntimeSta
                     state.devices.mark_offline(removed_dev)
             state.notify_ui()
 
-    # Serve built React PWA static files
+    # Serve built React PWA static files with strict no-cache for HTML/manifest
     web_dist = _get_web_dist_dir()
     if web_dist.exists():
-        assets_dir = web_dist / "assets"
-        if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API route not found")
-            candidate = (web_dist / full_path).resolve()
-            if full_path and candidate.is_file() and str(candidate).startswith(str(web_dist.resolve())):
-                return FileResponse(str(candidate))
+            if full_path:
+                candidate = (web_dist / full_path).resolve()
+                if candidate.is_file() and str(candidate).startswith(str(web_dist.resolve())):
+                    headers = (
+                        _IMMUTABLE_HEADERS
+                        if full_path.startswith("assets/")
+                        else _NO_CACHE_HEADERS
+                    )
+                    return FileResponse(str(candidate), headers=headers)
             index_file = web_dist / "index.html"
             if index_file.exists():
-                return FileResponse(str(index_file))
+                return FileResponse(str(index_file), headers=_NO_CACHE_HEADERS)
             return JSONResponse({"ok": False, "error": "PWA not built yet. Run npm run build in web/."}, status_code=503)
     else:
         @app.get("/")

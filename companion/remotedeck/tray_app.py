@@ -13,16 +13,18 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 import qrcode
 
+from . import __version__
 from .discovery import get_local_ip
 from .server import RuntimeState
 from .startup import is_startup_enabled, set_startup_enabled
+from .updater import check_for_update, spawn_in_place_update
 
-BG = "#111113"
-CARD = "#18181b"
-BORDER = "#27272a"
+BG = "#000000"
+CARD = "#111113"
+BORDER = "#222226"
 TEXT = "#f4f4f5"
-MUTED = "#a1a1aa"
-ACCENT = "#e4e4e7"
+MUTED = "#9b9ba6"
+ACCENT = "#8ab4f8"
 GREEN = "#22c55e"
 RED = "#ef4444"
 
@@ -106,13 +108,16 @@ class PairingWindow:
         self.pin_label.pack()
 
         self.url_label = tk.Label(qr_card, text="", bg=CARD, fg=MUTED, font=("Consolas", 9))
-        self.url_label.pack(pady=(4, 10))
+        self.url_label.pack(pady=(4, 2))
+        self.https_label = tk.Label(qr_card, text="", bg=CARD, fg=ACCENT, font=("Consolas", 8))
+        self.https_label.pack(pady=(0, 10))
 
         btn_row = tk.Frame(qr_card, bg=CARD)
         btn_row.pack()
-        self._make_btn(btn_row, "Copy URL", self._copy_url).pack(side="left", padx=4)
-        self._make_btn(btn_row, "New Code", self._rotate_code).pack(side="left", padx=4)
-        self._make_btn(btn_row, "Open Firewall", self._setup_firewall).pack(side="left", padx=4)
+        self._make_btn(btn_row, "Copy URL", self._copy_url).pack(side="left", padx=3)
+        self._make_btn(btn_row, "New Code", self._rotate_code).pack(side="left", padx=3)
+        self._make_btn(btn_row, "Firewall", self._setup_firewall).pack(side="left", padx=3)
+        self._make_btn(btn_row, "Update", self._check_and_update).pack(side="left", padx=3)
 
         # Connected devices section
         dev_card = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=16, pady=12)
@@ -199,6 +204,36 @@ class PairingWindow:
         except Exception as exc:
             messagebox.showerror("Firewall", str(exc), parent=self.root)
 
+    def _check_and_update(self) -> None:
+        def _worker() -> None:
+            info = check_for_update(force=True)
+            if not self.root:
+                return
+
+            def _show() -> None:
+                if info.get("error"):
+                    messagebox.showerror("Update Check", info["error"], parent=self.root)
+                    return
+                if not info.get("update_available"):
+                    messagebox.showinfo(
+                        "Up to Date",
+                        f"RemoteDeck v{__version__} is already the latest version.",
+                        parent=self.root,
+                    )
+                    return
+                if messagebox.askyesno(
+                    "Update Available",
+                    f"RemoteDeck v{info['latest_version']} is available (current v{__version__}).\n\n"
+                    "Update laptop & auto-reload connected phones now?",
+                    parent=self.root,
+                ):
+                    spawn_in_place_update()
+                    self.runtime.request_shutdown()
+
+            self.root.after(0, _show)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _revoke_device(self, device_id: str) -> None:
         self.runtime.devices.revoke(device_id)
         self.refresh()
@@ -210,13 +245,17 @@ class PairingWindow:
         cfg = self.runtime.config.get()["server"]
         port = int(cfg["port"])
         online = self.runtime.devices.online_count()
-        self.subtitle_lbl.config(text=f"{cfg['laptop_name']}  •  {online} phone(s) connected")
+        self.subtitle_lbl.config(text=f"v{__version__}  •  {cfg['laptop_name']}  •  {online} phone(s)")
 
         pair_url = self.runtime.get_pair_url()
         pin = self.runtime.devices.get_pairing_info()["pin"]
         formatted_pin = f"{pin[:3]} {pin[3:]}"
         self.pin_label.config(text=f"PIN: {formatted_pin}")
         self.url_label.config(text=f"http://{ip}:{port}")
+        if self.runtime.https_enabled:
+            self.https_label.config(text=f"Gyro Air-Mouse (HTTPS): {self.runtime.get_https_url()}")
+        else:
+            self.https_label.config(text="HTTPS gyro disabled (install cryptography)")
 
         qr = qrcode.QRCode(version=None, box_size=5, border=2)
         qr.add_data(pair_url)
@@ -294,6 +333,7 @@ class TrayController:
                 checked=lambda *_: is_startup_enabled(),
             ),
             pystray.MenuItem("Generate New Pairing Code", lambda *_: (self.runtime.devices.rotate_pairing_code(), self.runtime.notify_ui())),
+            pystray.MenuItem("Check for Updates", lambda *_: (self.window.show(), self.window._check_and_update())),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit RemoteDeck", lambda *_: self._quit()),
         )

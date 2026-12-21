@@ -71,6 +71,7 @@ def build_default_config() -> dict[str, Any]:
         "server": {
             "host": "0.0.0.0",
             "port": 8765,
+            "https_port": 8766,
             "laptop_name": hostname,
             "target_monitor": "auto",  # "auto" | monitor device name
         },
@@ -412,6 +413,8 @@ def build_default_config() -> dict[str, Any]:
             },
         ],
         "favorite_apps": [],
+        "layouts": [],
+        "active_layout_id": "",
         "trusted_devices": [],
         "secret_salt": secrets.token_hex(16),
     }
@@ -446,7 +449,7 @@ class ConfigStore:
                     if isinstance(raw, dict):
                         # Preserve user's pages/macros/favorites directly while filling missing top-level keys
                         merged = _deep_merge(defaults, raw)
-                        for list_key in ("pages", "macros", "favorite_apps", "trusted_devices"):
+                        for list_key in ("pages", "macros", "favorite_apps", "layouts", "trusted_devices"):
                             if list_key in raw and isinstance(raw[list_key], list):
                                 merged[list_key] = raw[list_key]
                         # Auto-fill browser paths if empty
@@ -494,12 +497,15 @@ class ConfigStore:
                 "server": {
                     "laptop_name": self._data["server"]["laptop_name"],
                     "port": self._data["server"]["port"],
+                    "https_port": self._data["server"].get("https_port", 8766),
                     "target_monitor": self._data["server"].get("target_monitor", "auto"),
                 },
                 "browsers": copy.deepcopy(self._data["browsers"]),
                 "pages": copy.deepcopy(self._data["pages"]),
                 "macros": copy.deepcopy(self._data["macros"]),
                 "favorite_apps": copy.deepcopy(self._data["favorite_apps"]),
+                "layouts": copy.deepcopy(self._data.get("layouts", [])),
+                "active_layout_id": self._data.get("active_layout_id", ""),
                 "trusted_devices": devices,
             }
 

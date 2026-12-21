@@ -73,6 +73,15 @@ A dark status & pairing window opens showing:
 
 ---
 
+## What's New in v2.0
+
+- **Minimalist Google TV–Style Remote** — Pure OLED black single-screen layout with soft pill controls, circular D-pad ring (plus built-in swipe touchpad toggle), and **zero bottom tab bars**. Secondary tools (**Apps**, **Macros**, **Keyboard**, **Layouts**, **Settings**) open as fast slide-up sheets.
+- **LG Magic Remote–Style Gyro Air-Mouse** — Real phone gyro pointing via **tap Air Mouse** (full click pad + vertical scroll wheel strip + sensitivity/invert) or **press-and-hold center OK** for quick pointing. Companion serves **both HTTP (`:8765`) and HTTPS (`:8766`)** with a seamless one-tap handoff so iOS Safari and Android Chrome unlock motion sensors without re-pairing.
+- **Complete Layout Customization & Presets** — Switch between **Google TV**, **Touchpad-First**, **Media Pro**, and **Tile Deck**, or build your own custom layouts (toggle/reorder blocks, D-pad size & default mode, volume style, shortcut columns, and custom shortcut picks). Stored per phone with one-tap **Push to PC / Pull from PC** sync.
+- **Laptop + Phone Synced Updates** — Strict `no-cache` headers for HTML/manifest, automatic `ui_build_id` reload on reconnect whenever the laptop updates, and a built-in **Update Laptop & Phone** button in both the Windows tray window and phone Settings.
+
+---
+
 ## Features
 
 - **Customisable Stream Deck Dashboard**
