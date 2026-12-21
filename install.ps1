@@ -1,8 +1,9 @@
 # RemoteDeck Universal Windows Setup and Updater
 # Paste into PowerShell on any Windows 10/11 laptop:
-#   irm https://raw.githubusercontent.com/jeevesh-2010/remotedeck/main/install.ps1 | iex
+#   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "https://raw.githubusercontent.com/jeevesh-2010/remotedeck/main/install.ps1?t=$(Get-Date -UFormat %s)" | iex
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $RepoOwner  = "jeevesh-2010"
 $RepoName   = "remotedeck"
@@ -26,6 +27,7 @@ function Write-WarnMsg([string]$msg) {
 }
 
 function Find-Python {
+    $ErrorActionPreference = "Continue"
     foreach ($candidate in @("python", "py")) {
         $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
         if (-not $cmd) { continue }
@@ -75,7 +77,10 @@ try {
         $pyUrl = "https://www.python.org/ftp/python/3.12.10/$pyFile"
         $pyInstaller = Join-Path $env:TEMP $pyFile
         try {
-            Invoke-WebRequest -Uri $pyUrl -OutFile $pyInstaller -UseBasicParsing
+            Invoke-WebRequest -Uri $pyUrl -OutFile $pyInstaller -UseBasicParsing -TimeoutSec 120
+            if (-not (Test-Path $pyInstaller) -or (Get-Item $pyInstaller).Length -lt 10MB) {
+                throw "Downloaded Python installer looks incomplete."
+            }
             Write-Ok "Downloaded $pyFile. Installing silently (takes ~30 seconds)..."
             $proc = Start-Process -FilePath $pyInstaller -ArgumentList "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1" -Wait -PassThru
             if ($proc.ExitCode -ne 0) {
@@ -115,6 +120,7 @@ try {
     } | ForEach-Object {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
+    Start-Sleep -Milliseconds 600
     Write-Ok "Ready to install into $InstallDir"
 
     # 3. Download latest files from GitHub (no Git required)
@@ -126,7 +132,10 @@ try {
     New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 
     try {
-        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 120
+        if (-not (Test-Path $zipPath) -or (Get-Item $zipPath).Length -lt 100KB) {
+            throw "Downloaded archive looks incomplete."
+        }
         Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
 
         $srcRoot = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
@@ -140,9 +149,15 @@ try {
             $dest = Join-Path $InstallDir $item.Name
             if ($item.Name -eq "companion" -and (Test-Path $dest)) {
                 foreach ($sub in Get-ChildItem -Path $item.FullName -Force) {
+                    if ($sub.Name -eq ".venv") { continue }
                     $subDest = Join-Path $dest $sub.Name
-                    if ($sub.Name -ne ".venv") {
+                    if ($sub.PSIsContainer) {
+                        if (Test-Path $subDest) {
+                            Remove-Item -Path $subDest -Recurse -Force
+                        }
                         Copy-Item -Path $sub.FullName -Destination $subDest -Recurse -Force
+                    } else {
+                        Copy-Item -Path $sub.FullName -Destination $subDest -Force
                     }
                 }
             } else {
@@ -164,12 +179,25 @@ try {
     $reqFile = Join-Path $companionDir "requirements.txt"
 
     Write-Step "Setting up Python virtual environment and packages"
-    if (-not (Test-Path $venvPy)) {
+    $venvOk = $false
+    if (Test-Path $venvPy) {
+        try {
+            & $venvPy -c "import sys; assert sys.version_info >= (3, 10)" 2>$null
+            if ($LASTEXITCODE -eq 0) { $venvOk = $true }
+        } catch {
+            $venvOk = $false
+        }
+    }
+    if (-not $venvOk) {
+        if (Test-Path $venvDir) {
+            Write-WarnMsg "Existing virtual environment looks broken. Recreating..."
+            Remove-Item -Path $venvDir -Recurse -Force
+        }
         & $pythonExe -m venv $venvDir
         if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment." }
     }
-    & $venvPy -m pip install --upgrade pip --quiet
-    & $venvPy -m pip install -r $reqFile --quiet
+    & $venvPy -m pip install --upgrade pip --disable-pip-version-check --quiet
+    & $venvPy -m pip install -r $reqFile --disable-pip-version-check
     if ($LASTEXITCODE -ne 0) { throw "Failed to install Python dependencies from requirements.txt." }
     Write-Ok "Companion packages installed."
 
@@ -214,24 +242,24 @@ try {
     if (-not $SkipFw) {
         Write-Step "Configuring Windows Firewall for local Wi-Fi (TCP $Port)"
         $ruleName = "RemoteDeck Local Wi-Fi ($Port)"
-        $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
-        if ($existing) {
-            Write-Ok "Firewall rule already exists."
-        } else {
-            $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-            if ($isAdmin) {
-                New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private -ErrorAction SilentlyContinue | Out-Null
-                Write-Ok "Firewall rule added."
+        try {
+            $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+            if ($existing) {
+                Write-Ok "Firewall rule already exists."
             } else {
-                Write-WarnMsg "Requesting Administrator approval to add the Firewall rule..."
-                $fwCmd = "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private | Out-Null"
-                try {
+                $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                if ($isAdmin) {
+                    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private -ErrorAction Stop | Out-Null
+                    Write-Ok "Firewall rule added."
+                } else {
+                    Write-WarnMsg "Requesting Administrator approval to add the Firewall rule..."
+                    $fwCmd = "New-NetFirewallRule -DisplayName '$ruleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Private | Out-Null"
                     Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile -Command `"$fwCmd`""
                     Write-Ok "Firewall rule configured."
-                } catch {
-                    Write-WarnMsg "Skipped firewall rule (you can click 'Open Firewall' inside RemoteDeck later)."
                 }
             }
+        } catch {
+            Write-WarnMsg "Skipped firewall rule (you can run companion\scripts\setup_firewall.ps1 as Admin later)."
         }
     }
 

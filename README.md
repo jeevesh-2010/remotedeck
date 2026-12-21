@@ -21,7 +21,7 @@ No cloud servers. No external accounts. No app-store installs required.
 Paste this single command into **PowerShell** on **any Windows 10 or Windows 11 laptop** — it automatically downloads RemoteDeck, installs Python packages into a local `.venv`, creates a Desktop shortcut, adds the Private Wi-Fi Firewall rule, and launches the QR pairing window (no Git or Node.js required!):
 
 ```powershell
-irm https://raw.githubusercontent.com/jeevesh-2010/remotedeck/main/install.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "https://raw.githubusercontent.com/jeevesh-2010/remotedeck/main/install.ps1?t=$(Get-Date -UFormat %s)" | iex
 ```
 
 Re-running the same command later cleanly updates RemoteDeck while keeping your saved tiles, macros, and paired phones in `%APPDATA%\RemoteDeck\config.json`.
