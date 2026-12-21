@@ -1,0 +1,16 @@
+# Python virtual env & caches
+companion/.venv/
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+
+# Node dependencies (web/dist is intentionally committed for zero-Node installs)
+web/node_modules/
+
+# Local config & diagnostics
+config.json
+diag_*
+.env*
+.DS_Store
+Thumbs.db
